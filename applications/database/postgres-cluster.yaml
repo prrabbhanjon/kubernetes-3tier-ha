@@ -1,0 +1,45 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: orders-db
+  namespace: orders-app
+
+spec:
+  instances: 3
+
+  enableSuperuserAccess: false
+
+  bootstrap:
+    initdb:
+      database: orders
+      owner: orders_user
+
+  storage:
+    storageClass: standard
+    size: 5Gi
+
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    nodeSelector:
+      node-role.kubernetes.io/worker: ""
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  postgresql:
+    parameters:
+      max_connections: "100"
+      shared_buffers: "128MB"
+      log_min_duration_statement: "1000"
+
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required

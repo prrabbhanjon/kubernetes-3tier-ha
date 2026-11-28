@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Order Management System</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #f1f5f9;
+            margin: 0;
+            color: #1e293b;
+        }
+
+        header {
+            background: #14253e;
+            color: white;
+            padding: 25px;
+        }
+
+        main {
+            padding: 25px;
+            max-width: 1300px;
+            margin: auto;
+        }
+
+        .card {
+            background: white;
+            padding: 20px;
+            margin-bottom: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px #0001;
+            overflow-x: auto;
+        }
+
+        input, select, button {
+            padding: 10px;
+            margin: 5px;
+            border: 1px solid #cbd5e1;
+            border-radius: 5px;
+        }
+
+        button {
+            background: #2563eb;
+            color: white;
+            border: none;
+            cursor: pointer;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th, td {
+            padding: 12px;
+            border-bottom: 1px solid #e2e8f0;
+            text-align: left;
+        }
+
+        th {
+            background: #e2e8f0;
+        }
+
+        .delete {
+            background: #dc2626;
+        }
+
+        #message {
+            padding: 10px;
+            color: #334155;
+        }
+    </style>
+</head>
+
+<body>
+
+<header>
+    <h1>Order Management System</h1>
+    <p>Kubernetes HA | FastAPI | PostgreSQL</p>
+</header>
+
+<main>
+
+    <section class="card">
+        <h2>Create Order</h2>
+
+        <form id="orderForm">
+            <input id="customer" placeholder="Customer name"
+                   maxlength="100" required>
+
+            <input id="product" placeholder="Product name"
+                   maxlength="100" required>
+
+            <input id="quantity" type="number"
+                   placeholder="Quantity" min="1" required>
+
+            <input id="price" type="number"
+                   placeholder="Price" min="0" step="0.01" required>
+
+            <button type="submit">Create Order</button>
+        </form>
+
+        <div id="message"></div>
+    </section>
+
+    <section class="card">
+        <h2>Orders Dashboard</h2>
+
+        <p>Total Orders: <strong id="total">0</strong></p>
+
+        <button onclick="loadOrders()">Refresh Orders</button>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Customer</th>
+                    <th>Product</th>
+                    <th>Quantity</th>
+                    <th>Price</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                </tr>
+            </thead>
+            <tbody id="orders"></tbody>
+        </table>
+    </section>
+
+</main>
+
+<script>
+const API = "/api/orders";
+
+function message(text) {
+    document.getElementById("message").textContent = text;
+}
+
+async function request(url, options = {}) {
+    const response = await fetch(url, options);
+
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+
+    return response.json();
+}
+
+async function loadOrders() {
+    try {
+        const orders = await request(API);
+        const tbody = document.getElementById("orders");
+
+        tbody.replaceChildren();
+
+        document.getElementById("total").textContent =
+            orders.length;
+
+        for (const order of orders) {
+            const row = document.createElement("tr");
+
+            const values = [
+                order.id,
+                order.customer_name,
+                order.product_name,
+                order.quantity,
+                Number(order.price).toFixed(2)
+            ];
+
+            for (const value of values) {
+                const cell = document.createElement("td");
+                cell.textContent = value;
+                row.appendChild(cell);
+            }
+
+            const statusCell = document.createElement("td");
+            const select = document.createElement("select");
+
+            for (const status of [
+                "PENDING",
+                "PROCESSING",
+                "COMPLETED",
+                "CANCELLED"
+            ]) {
+                const option = document.createElement("option");
+
+                option.value = status;
+                option.textContent = status;
+                option.selected = status === order.status;
+
+                select.appendChild(option);
+            }
+
+            select.onchange = () =>
+                updateOrder(order.id, select.value);
+
+            statusCell.appendChild(select);
+            row.appendChild(statusCell);
+
+            const action = document.createElement("td");
+            const button = document.createElement("button");
+
+            button.textContent = "Delete";
+            button.className = "delete";
+            button.onclick = () => deleteOrder(order.id);
+
+            action.appendChild(button);
+            row.appendChild(action);
+
+            tbody.appendChild(row);
+        }
+
+    } catch (error) {
+        message("Unable to load orders: " + error.message);
+    }
+}
+
+document.getElementById("orderForm").onsubmit =
+    async function(event) {
+        event.preventDefault();
+
+        const order = {
+            customer_name:
+                document.getElementById("customer").value,
+
+            product_name:
+                document.getElementById("product").value,
+
+            quantity:
+                Number(document.getElementById("quantity").value),
+
+            price:
+                document.getElementById("price").value
+        };
+
+        try {
+            await request(API, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify(order)
+            });
+
+            message("Order created successfully");
+            event.target.reset();
+
+            await loadOrders();
+
+        } catch (error) {
+            message("Unable to create order: " + error.message);
+        }
+    };
+
+async function updateOrder(id, status) {
+    try {
+        await request(`${API}/${id}`, {
+            method: "PATCH",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({status})
+        });
+
+        message("Order updated successfully");
+
+    } catch (error) {
+        message("Update failed: " + error.message);
+    }
+
+    await loadOrders();
+}
+
+async function deleteOrder(id) {
+    if (!confirm(`Delete order ${id}?`)) {
+        return;
+    }
+
+    try {
+        await request(`${API}/${id}`, {
+            method: "DELETE"
+        });
+
+        message("Order deleted successfully");
+
+        await loadOrders();
+
+    } catch (error) {
+        message("Delete failed: " + error.message);
+    }
+}
+
+loadOrders();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders-frontend
+  namespace: orders-app
+
+spec:
+  type: ClusterIP
+
+  selector:
+    app: orders-frontend
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

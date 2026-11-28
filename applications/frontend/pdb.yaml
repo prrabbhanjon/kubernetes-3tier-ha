@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders-frontend-pdb
+  namespace: orders-app
+
+spec:
+  minAvailable: 2
+
+  selector:
+    matchLabels:
+      app: orders-frontend

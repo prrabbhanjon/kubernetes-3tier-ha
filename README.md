@@ -1,6 +1,6 @@
-# Kubernetes High Availability Infrastructure | Podman + kind
+# Three-Tier High Availability Application on Kubernetes | Podman + kind
 
-A production-style learning lab using kind, Podman, three control-plane nodes and three workers. This repository covers the infrastructure foundation, CoreDNS HA, etcd backup and controlled node-failure exercises. The PostgreSQL/FastAPI/NGINX three-tier application is a future phase; the included NGINX deployment is a smoke-test workload only.
+A production-style learning lab using kind, Podman, three control-plane nodes and three workers. This repository documents the infrastructure foundation, CoreDNS HA, etcd operations, CloudNativePG PostgreSQL replication, FastAPI REST backend, NGINX frontend and Traefik ingress. Internal end-to-end routing is verified; external browser access through HAProxy remains to be confirmed.
 
 ## 1. Architecture and environment
 
@@ -23,7 +23,7 @@ graph TD
   W3[Worker 3 / zone-c] --> DNS
 ```
 
-Observed environment (November 2026): ARM64, Podman client 5.8.3/server 5.8.11, kind v0.33.0, Kubernetes v1.37.0, containerd 2.3.4, libkrun VM, 10 vCPUs, 14.9 GiB RAM, 93 GiB disk, rootful Podman, cgroup v2/systemd, crun. Default kindnet CNI and local-path storage. The observed API load balancer was Envoy v1.36.2, not HAProxy. Versions may differ on another installation; the configuration uses the installed kind release's default node image.
+Observed environment (November 2026): Podman client 5.8.3/server 5.8.11, kind v0.33.0, Kubernetes v1.37.0, containerd 2.3.4, libkrun runtime, rootful Podman, cgroup v2/systemd, crun. Default kindnet CNI and local-path storage. The observed API load balancer was Envoy v1.36.2, not HAProxy. Versions may differ on another installation; the configuration uses the installed kind release's default node image.
 
 All six nodes run inside one VM. Zones are simulated labels, not independent failure domains. The shared runtime, single Envoy container and local storage are single points of failure. This is not a production deployment or a physical HA design.
 
@@ -42,7 +42,7 @@ Open Podman Desktop and initialize a machine if none exists. For an existing sto
 
 ```bash
 podman machine stop
-podman machine set --cpus 10 --memory 15258 --rootful=true
+podman machine set --rootful=true
 podman machine start
 podman machine list
 podman system connection list
@@ -50,16 +50,15 @@ podman info --format json | jq '.host | {cgroupVersion,cgroupManager,ociRuntime,
 podman machine ssh 'free -h; nproc; df -h /'
 ```
 
-If no machine exists, initialize one instead with `podman machine init --cpus 10 --memory 15258 --disk-size 93 --rootful`, then start it. Use the default rootful connection (check `podman system connection list`). The observed VM provider was libkrun; no provider switch was required. Reserve sufficient resources for the host environment. Do not delete an existing machine just to resize it.
+If no machine exists, initialize one instead with `podman machine init --rootful`, then start it. Use the default rootful connection (check `podman system connection list`). The observed VM provider was libkrun; no provider switch was required. Reserve sufficient resources for the host environment. Do not delete an existing machine just to resize it.
 
-![Runtime verification](docs/screenshots/01-runtime.png)
+
 
 ## 3. Set up the project
 
-Place this repository in `~/kubernetes-3tier-ha` (or use your own path), then:
+From the project root:
 
 ```bash
-cd ~/kubernetes-3tier-ha
 export KIND_EXPERIMENTAL_PROVIDER=podman
 kind get clusters
 podman ps -a
@@ -294,40 +293,451 @@ Correction: remove the worker-role label from the startup YAML; keep allowed top
 
 ![Kubelet root cause](docs/screenshots/07-rca.png)
 
-## 12. Save to GitHub
+## 12. Three-tier application architecture
 
-Create an empty GitHub repository named `kubernetes-3tier-ha` (private if desired). Do not initialize it with another README if pushing a fresh local repository. From your project directory:
-
-```bash
-git init -b main
-git status --short
-git add README.md .gitignore infrastructure/ scripts/ applications/ docs/
-git diff --cached --stat
-git diff --cached --name-only
-git commit -m "Build six-node Kubernetes HA lab with Podman"
-git remote add origin https://github.com/YOUR_USERNAME/kubernetes-3tier-ha.git
-git push -u origin main
+```mermaid
+flowchart TD
+  B[Browser: orders.local:8888] -. External validation pending .-> H[HAProxy: 8888 to 8080]
+  H --> N[Traefik NodePort: 30080]
+  C[Internal DNS client] --> T[Traefik Service: 80]
+  N --> T
+  T --> I[Traefik replicas / Ingress: orders.local]
+  I --> F[NGINX frontend Service: 80]
+  F --> F1[NGINX replicas x3]
+  F1 -->|/api/orders| A[FastAPI Service: 8000]
+  A --> A1[FastAPI replicas x3]
+  A1 --> D[orders-db-rw: 5432]
+  D --> P[PostgreSQL primary]
+  P -->|WAL streaming| S1[Standby 1]
+  P -->|WAL streaming| S2[Standby 2]
 ```
 
-Replace YOUR_USERNAME with your GitHub account. Authenticate using your configured Git credential helper or GitHub CLI. If the directory already has a repository or origin, inspect `git status` and `git remote -v` before adding or changing anything. Review the staged files carefully; never commit etcd snapshots, kubeconfigs, tokens, private keys or raw sensitive logs. `.gitignore` does not untrack files already committed.
+Target worker placement: one instance of each application tier per worker, using required hostname anti-affinity. Traefik also targets one replica per worker. Strict anti-affinity prevents a third replica from scheduling on two surviving workers. Service routing and replication are not substitutes for independent physical failure domains.
 
-## 13. Results and future phases
-
-Confirmed from lab output: six Ready nodes, CoreDNS one per control plane, PDB minAvailable=2, three DNS endpoints, successful internal/external and individual DNS lookups, three healthy etcd members, scheduler/controller-manager leader identities. The user reported the subsequent procedure worked, but detailed snapshot/failover outputs were not supplied; record measured results locally. The packaged scripts and smoke-test manifest are consolidated versions of the commands, not independently executed against the running environment.
-
-Next: worker failover measurements, verify CNI NetworkPolicy support, CloudNativePG database replication, FastAPI backend, NGINX frontend, ingress/load balancing, TLS, GitOps, metrics/logging and application backup/restore. Default local-path storage does not provide cross-node data replication. Do not assume NetworkPolicy enforcement without testing the installed CNI.
-
-## 14. Next implementation phase (planned, not yet verified)
-
-The three-tier application will use CloudNativePG PostgreSQL (three instances), Python FastAPI and NGINX. Before installation, verify all nodes and storage, inspect the available Helm chart versions and confirm Kubernetes compatibility.
+## 13. Deploy CloudNativePG and PostgreSQL
 
 ```bash
+kubectl config use-context kind-three-tier-ha
 kubectl get nodes
 kubectl get storageclass
 helm version
 helm repo add cnpg https://cloudnative-pg.github.io/charts
 helm repo update
 helm search repo cnpg/cloudnative-pg --versions
+helm upgrade --install cnpg cnpg/cloudnative-pg -n cnpg-system \
+  --create-namespace --version 0.29.2 --wait --timeout 5m
+kubectl -n cnpg-system get pods -o wide
+kubectl explain cluster.spec.postgresql.synchronous
+kubectl create namespace orders-app --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply --dry-run=server -f applications/database/postgres-cluster.yaml
+kubectl apply -f applications/database/postgres-cluster.yaml
+kubectl -n orders-app wait --for=condition=Ready cluster/orders-db --timeout=600s
+kubectl -n orders-app get cluster,pods,pvc,svc -o wide
 ```
 
-Database operator installation, replication, application deployment and application failover are not claimed as completed.
+The chart version above was the proposed installation pin; the deployed CNPG chart version was not captured. Confirm with `helm list -n cnpg-system`. Verify compatibility before reproducing the lab.
+
+Database manifest design (`applications/database/postgres-cluster.yaml`):
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: orders-db
+  namespace: orders-app
+spec:
+  instances: 3
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: orders
+      owner: orders_user
+  storage:
+    storageClass: standard
+    size: 5Gi
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    nodeSelector:
+      node-role.kubernetes.io/worker: ""
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
+  postgresql:
+    parameters:
+      max_connections: "100"
+      shared_buffers: "128MB"
+      log_min_duration_statement: "1000"
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+```
+
+The intended configuration requires one synchronous standby acknowledgement; verify live settings rather than assuming the manifest matches the installed cluster. If both standbys fail, writes can block. Local-path PVCs are node-bound; PostgreSQL provides database-level replication, not shared storage HA.
+
+| Service | Function |
+|---|---|
+| orders-db-rw | Current primary, read/write |
+| orders-db-ro | Standbys, read-only |
+| orders-db-r | Any available instance |
+
+```bash
+PRIMARY=$(kubectl -n orders-app get cluster orders-db -o jsonpath='{.status.currentPrimary}')
+kubectl -n orders-app exec "$PRIMARY" -c postgres -- psql -U postgres -d postgres -c 'SELECT application_name,state,sync_state FROM pg_stat_replication;'
+kubectl -n orders-app exec "$PRIMARY" -c postgres -- psql -U postgres -c 'SHOW synchronous_standby_names;'
+```
+
+### Schema and test data
+
+```bash
+kubectl -n orders-app exec -i "$PRIMARY" -c postgres -- psql -U postgres -d orders -v ON_ERROR_STOP=1 <<'SQL'
+SET ROLE orders_user;
+CREATE TABLE IF NOT EXISTS orders (
+ id BIGSERIAL PRIMARY KEY,
+ customer_name VARCHAR(100) NOT NULL,
+ product_name VARCHAR(100) NOT NULL,
+ quantity INTEGER NOT NULL CHECK (quantity > 0),
+ price NUMERIC(10,2) NOT NULL CHECK (price >= 0),
+ status VARCHAR(20) DEFAULT 'PENDING',
+ created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+SQL
+```
+
+Seed a fresh database once only; rerunning the original insert created duplicate sample rows in this lab. Existing records are intentionally preserved.
+
+```sql
+INSERT INTO orders (customer_name,product_name,quantity,price) VALUES
+('Customer A','Kubernetes Training',1,4999),
+('Customer B','Cloud Infrastructure',2,2999),
+('Customer C','Python Course',1,1999);
+```
+
+```bash
+for POD in orders-db-1 orders-db-2 orders-db-3; do
+  echo "=== $POD ==="
+  kubectl -n orders-app exec "$POD" -c postgres -- psql -U postgres -d orders -c 'SELECT pg_is_in_recovery(), COUNT(*) FROM orders;'
+done
+```
+
+**Observed:** orders-db-2 primary (false), orders-db-1 and orders-db-3 standbys (true), seven rows on each. A previous failover test record (ID 34) was present. This confirms matching row counts at observation time; exact failover RTO, RPO and synchronous state were not captured. The sequence gap is consistent with sequence caching/WAL behavior but does not independently prove failover.
+
+![Database replication](docs/screenshots/08-postgres.png)
+
+## 14. FastAPI backend
+
+Files: `applications/backend/{main.py,requirements.txt,Containerfile,deployment.yaml,service.yaml,pdb.yaml}`. The existing repository contains these files; this guide does not overwrite them.
+
+The backend uses parameterized psycopg SQL, Pydantic validation, separate liveness and readiness endpoints, a non-root container user and database credentials injected from Secret `orders-db-app` (username/password keys). DB_HOST=orders-db-rw, DB_PORT=5432, DB_NAME=orders. The initial design opens a database connection per request, without pooling or application authentication.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | / | Pod hostname and application information |
+| GET | /healthz | Process liveness |
+| GET | /readyz | Database query readiness |
+| GET | /api/orders | List orders |
+| GET | /api/orders/{id} | Retrieve order |
+| POST | /api/orders | Create order |
+| PATCH | /api/orders/{id} | Update status |
+| DELETE | /api/orders/{id} | Delete order |
+| GET | /docs | OpenAPI UI |
+
+Baseline dependencies: fastapi 0.115.12, uvicorn 0.34.2, psycopg[binary] 3.2.9. These are historical pins, not current security recommendations. Containerfile uses python:3.12-slim and UID/GID 10001. Deployment targets three worker replicas, rolling update maxSurge=0/maxUnavailable=1, PDB minAvailable=2, CPU requests 100m and memory 128Mi per pod. Service is ClusterIP port 8000. Image is `localhost/orders-backend:1.0.0` with imagePullPolicy Never for the preloaded lab image.
+
+```bash
+cd applications/backend
+podman build -t localhost/orders-backend:1.0.0 -f Containerfile .
+```
+
+### Incident: container build filesystem access failure
+
+Observed error: `faccessat <project>/applications/backend: connection refused`. All six Kubernetes nodes and three database pods remained healthy. Native files were readable on the host but the same directory was inaccessible inside the container runtime VM. Underlying shared filesystem failure mechanism was not established. No cluster recreation or restart was needed for the proposed workaround.
+
+```bash
+podman machine ssh "ls -ld '$PWD'"
+podman machine ssh 'mkdir -p ~/orders-backend-build'
+tar -czf - Containerfile main.py requirements.txt | podman machine ssh 'tar -xzf - -C ~/orders-backend-build'
+podman machine ssh 'cd ~/orders-backend-build && sudo podman build -t localhost/orders-backend:1.0.0 -f Containerfile .'
+podman machine ssh 'sudo podman save --format docker-archive -o /var/tmp/orders-backend-1.0.0.tar localhost/orders-backend:1.0.0'
+podman machine ssh 'for NODE in three-tier-ha-worker three-tier-ha-worker2 three-tier-ha-worker3; do
+  sudo podman exec -i "$NODE" ctr --namespace k8s.io images import - < /var/tmp/orders-backend-1.0.0.tar || exit 1
+done'
+for NODE in three-tier-ha-worker three-tier-ha-worker2 three-tier-ha-worker3; do
+  podman exec "$NODE" crictl images | grep orders-backend
+done
+kubectl -n orders-app get secret orders-db-app
+kubectl apply --dry-run=server -f deployment.yaml -f service.yaml -f pdb.yaml
+kubectl apply -f deployment.yaml -f service.yaml -f pdb.yaml
+kubectl -n orders-app rollout status deployment/orders-backend --timeout=300s
+kubectl -n orders-app get pods -o wide
+```
+
+Alternative for a healthy shared filesystem: `podman save --format docker-archive -o /tmp/orders-backend.tar localhost/orders-backend:1.0.0`, then `kind load image-archive /tmp/orders-backend.tar --name three-tier-ha` with `KIND_EXPERIMENTAL_PROVIDER=podman`.
+
+### API validation (initial temporary port-forward)
+
+```bash
+kubectl -n orders-app port-forward svc/orders-backend 8000:8000
+# In a separate terminal:
+curl -fsS http://localhost:8000/healthz
+curl -fsS http://localhost:8000/readyz
+curl -fsS http://localhost:8000/api/orders | jq
+```
+
+Observed: healthy, ready, seven database records. This confirms backend connectivity; exact image build and import logs were not supplied. Three backend replicas are the desired state; verify `kubectl -n orders-app get deployment orders-backend` and EndpointSlices for live counts.
+
+![Backend API](docs/screenshots/09-backend.png)
+
+## 15. NGINX frontend and Kustomize
+
+Files in `applications/frontend/`: index.html, nginx.conf, deployment.yaml, service.yaml, pdb.yaml, kustomization.yaml. The browser uses same-origin `/api/orders` calls. NGINX proxies `/api/` to `http://orders-backend.orders-app.svc.cluster.local:8000` without stripping the prefix. The frontend supports listing, creating, updating and deleting orders. No external JavaScript dependencies are required.
+
+Kustomize generates hashed ConfigMaps from HTML and NGINX configuration; they are mounted read-only. The deployment uses `nginxinc/nginx-unprivileged:stable-alpine`, port 8080, three replicas, required hostname anti-affinity and a PDB of two. Service maps port 80 to the named HTTP container port. Pin the image by tested version/digest before production use.
+
+```bash
+# From repository root
+kubectl kustomize applications/frontend
+kubectl apply -k applications/frontend --dry-run=server
+kubectl apply -k applications/frontend
+kubectl -n orders-app rollout status deployment/orders-frontend --timeout=300s
+kubectl -n orders-app get pods,svc,pdb -o wide
+```
+
+Observed: `deployment "orders-frontend" successfully rolled out`. Initial local port 8080 was occupied; using 8081 avoided the conflict. To test temporarily:
+
+```bash
+kubectl -n orders-app port-forward svc/orders-frontend 8081:80
+# Browser: http://localhost:8081
+# In another terminal:
+curl -fsS http://localhost:8081/api/orders | jq
+```
+
+Port-forward selects a pod and is not a permanent ingress solution or a valid service load-balancing test. The latest API output contains updated order statuses (three completed, two cancelled, one pending and one processing). The output confirms status changes in the database, not the specific client that made those changes.
+
+## 16. Traefik ingress controller (Helm)
+
+```bash
+mkdir -p infrastructure/ingress
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+helm search repo traefik/traefik --versions | head -10
+helm show values traefik/traefik --version 43.0.0 > /tmp/traefik-default-values.yaml
+```
+
+### Incident: chart schema mismatch
+
+Chart 43.0.0 rejected top-level `logs` and `service.type`. The corrected structure uses `service.spec.type`, `log` and `accessLog`. Installation succeeded with Traefik v3.8.0 after correction. Pin the chart and render before installation.
+
+Reference `infrastructure/ingress/traefik-values.yaml`:
+
+```yaml
+deployment:
+  enabled: true
+  kind: Deployment
+  replicas: 3
+ingressClass:
+  enabled: true
+  isDefaultClass: false
+  name: traefik
+providers:
+  kubernetesIngress:
+    enabled: true
+    ingressClass: traefik
+  kubernetesCRD:
+    enabled: true
+service:
+  enabled: true
+  spec:
+    type: NodePort
+    externalTrafficPolicy: Cluster
+ports:
+  web:
+    port: 8000
+    exposedPort: 80
+    nodePort: 30080
+    expose: {default: true}
+  websecure:
+    port: 8443
+    exposedPort: 443
+    nodePort: 30443
+    expose: {default: true}
+nodeSelector:
+  node-role.kubernetes.io/worker: ""
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
+        topologyKey: kubernetes.io/hostname
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate: {maxUnavailable: 1, maxSurge: 0}
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+ingressRoute:
+  dashboard:
+    enabled: false
+log:
+  level: INFO
+accessLog:
+  enabled: true
+```
+
+```bash
+helm template traefik traefik/traefik --version 43.0.0 -n traefik-system -f infrastructure/ingress/traefik-values.yaml > /tmp/traefik-rendered.yaml
+helm upgrade --install traefik traefik/traefik --version 43.0.0 -n traefik-system --create-namespace -f infrastructure/ingress/traefik-values.yaml --wait --timeout 5m
+kubectl -n traefik-system get pods,svc,pdb -o wide
+kubectl get ingressclass
+```
+
+`infrastructure/ingress/orders-ingress.yaml`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders-ingress
+  namespace: orders-app
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: orders.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orders-frontend
+                port:
+                  number: 80
+```
+
+```bash
+kubectl apply --dry-run=server -f infrastructure/ingress/orders-ingress.yaml
+kubectl apply -f infrastructure/ingress/orders-ingress.yaml
+kubectl -n orders-app get ingress
+kubectl -n ha-test exec dns-client -- wget -qO- --header='Host: orders.local' http://traefik.traefik-system.svc.cluster.local/api/orders
+```
+
+Observed: ingress created, host orders.local, seven JSON records returned through Traefik → NGINX → FastAPI → PostgreSQL. Service ClusterIP 10.96.24.120, NodePorts 30080 and 30443; ingress ADDRESS blank, consistent with the NodePort design. HTTPS is not configured simply because the secure port exists.
+
+![Traefik ingress verification](docs/screenshots/10-ingress.png)
+
+## 17. External access without port-forward (pending validation)
+
+The existing cluster does not publish application NodePorts to the host. A separate HAProxy container on the verified `kind` bridge network provides a loopback-only published port. No existing cluster recreation is necessary. HAProxy itself is a single point of failure. Use dynamic worker IP discovery and rerender the config if addresses change.
+
+From `infrastructure/ingress/`:
+
+```bash
+WORKER1=$(kubectl get node three-tier-ha-worker -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+WORKER2=$(kubectl get node three-tier-ha-worker2 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+WORKER3=$(kubectl get node three-tier-ha-worker3 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+cat > haproxy.cfg <<CFG
+global
+    log stdout format raw local0
+    maxconn 4096
+defaults
+    log global
+    mode tcp
+    option tcplog
+    timeout connect 5s
+    timeout client 60s
+    timeout server 60s
+frontend ingress_http
+    bind *:8080
+    default_backend traefik_http
+backend traefik_http
+    balance roundrobin
+    option tcp-check
+    server worker1 ${WORKER1}:30080 check inter 2s fall 3 rise 2
+    server worker2 ${WORKER2}:30080 check inter 2s fall 3 rise 2
+    server worker3 ${WORKER3}:30080 check inter 2s fall 3 rise 2
+CFG
+podman machine ssh 'mkdir -p ~/orders-ingress'
+cat haproxy.cfg | podman machine ssh 'cat > ~/orders-ingress/haproxy.cfg'
+podman machine ssh 'sudo podman run -d --name orders-ingress-lb --network kind --restart=unless-stopped -p 127.0.0.1:8888:8080 -v "$HOME/orders-ingress/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro,Z" docker.io/library/haproxy:3.0-alpine'
+```
+
+If the container exists already, inspect it instead of running a duplicate. Validate the host-side listener and hostname independently:
+
+```bash
+podman ps -a --filter name=orders-ingress-lb
+podman port orders-ingress-lb
+podman logs --tail=30 orders-ingress-lb
+curl -v --connect-timeout 5 -H 'Host: orders.local' http://127.0.0.1:8888/healthz
+# Add hostname only if missing; do not overwrite existing hosts entries.
+grep -w orders.local /etc/hosts || printf '\n127.0.0.1 orders.local\n' | sudo tee -a /etc/hosts
+curl -fsS --resolve orders.local:8888:127.0.0.1 http://orders.local:8888/api/orders | jq
+curl -fsS http://orders.local:8888/api/orders | jq
+```
+
+Expected GUI: **http://orders.local:8888/**. Last supplied output showed the hosts file lacked the required entry and a silent curl returned no data. A correction was provided, but HAProxy container state and successful external response have not yet been supplied. The internal Ingress test is confirmed; external access is not. Keep the endpoint local because authentication and TLS are pending. For new labs a non-mDNS hostname such as `orders.test` can avoid `.local` resolution ambiguity; changing it requires updating both Ingress and client resolution.
+
+## 18. Validation and future work
+
+| Test | Evidence status |
+|---|---|
+| Six-node cluster | Verified: all Ready |
+| CoreDNS HA and internal/external DNS | Verified |
+| etcd health | Verified: three healthy members |
+| etcd snapshot and control plane failover | Procedure reported working; detailed output not captured |
+| PostgreSQL cluster | Verified: three Running instances |
+| Replicated rows | Verified: seven on each instance |
+| Database primary failover | Prior test record and current primary observed; timing and exact event sequence not captured |
+| FastAPI health/readiness and GET | Verified |
+| NGINX rollout | Verified |
+| Traefik install and internal host routing | Verified |
+| External HAProxy endpoint | Pending |
+| Full CRUD, backend and ingress load distribution | Partial / pending detailed tests |
+| Measured end-to-end failure tests | Pending |
+| TLS, authentication, enforced NetworkPolicy | Pending |
+| Metrics, logs, GitOps and disaster recovery | Pending |
+
+Next: verify browser access; capture actual GUI screenshot; test service endpoint distribution; simulate single ingress/backend replica loss, then a single worker outage only after checking database quorum and backups. Measure HTTP success/failure and recovery times. Restore healthy nodes before additional exercises. For database backups use a dedicated PostgreSQL backup/restore solution; etcd snapshots alone do not protect database files. Consider MetalLB, TLS via cert-manager, authentication, verified CNI policy support, Prometheus/Grafana, centralized logs and Argo CD. Use a registry and immutable image versions for GitOps rather than manual image preload.
+
+## 19. Repository structure and Git workflow
+
+```text
+applications/
+  backend/        # FastAPI, Containerfile, Deployment, Service, PDB
+  database/       # CloudNativePG Cluster
+  frontend/       # NGINX, HTML, Kustomize, Deployment, Service, PDB
+  ha-test.yaml
+infrastructure/
+  kind-ha.yaml
+  coredns-patch.yaml
+  coredns-pdb.yaml
+  ingress/        # Traefik values, Ingress, HAProxy config
+scripts/          # etcd health and backup
+  etcd.sh
+  backup-etcd.sh
+docs/screenshots/ # sanitized terminal evidence
+gitops/           # reserved for later phases
+tests/            # reserved for future automated tests
+README.md
+```
+
+For the already initialized repository, do not add the remote again or force push. Review and commit the intended files:
+
+```bash
+git status --short
+git remote -v
+git add README.md docs/screenshots/ applications/backend/ applications/database/ applications/frontend/ infrastructure/ingress/
+git diff --cached --stat
+git diff --cached --name-only
+git commit -m "Document three-tier Kubernetes HA application and Traefik ingress"
+git push origin main
+```
+
+Exclude credentials, Secret exports, kubeconfigs, image archives, backups, raw private logs and temporary Helm values backups. Do not stage `*.bak` files; remove them from the staging area if needed. Existing files should be reviewed before committing. This documentation update is not a source-code replacement and has not been executed against the live cluster.
