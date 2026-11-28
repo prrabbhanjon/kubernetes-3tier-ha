@@ -1,12 +1,14 @@
-# Kubernetes HA Lab on macOS with Podman Desktop
+# Kubernetes High Availability Infrastructure | Podman + kind
 
 A production-style learning lab using kind, Podman, three control-plane nodes and three workers. This repository covers the infrastructure foundation, CoreDNS HA, etcd backup and controlled node-failure exercises. The PostgreSQL/FastAPI/NGINX three-tier application is a future phase; the included NGINX deployment is a smoke-test workload only.
 
 ## 1. Architecture and environment
 
+**Evidence note:** Terminal screenshot-style images in this guide are reconstructed from supplied command outputs, with selected columns and lines for readability. They are not original screen captures. No unobserved backup or failover result is depicted.
+
 ```mermaid
 graph TD
-  Mac[Mac mini M4 Pro / Podman VM] --> LB[Envoy API LB :6445]
+  Runtime[Podman environment] --> LB[Envoy API LB :6445]
   LB --> CP1[Control plane 1 / etcd / CoreDNS]
   LB --> CP2[Control plane 2 / etcd / CoreDNS]
   LB --> CP3[Control plane 3 / etcd / CoreDNS]
@@ -21,16 +23,15 @@ graph TD
   W3[Worker 3 / zone-c] --> DNS
 ```
 
-Observed environment (November 2026): macOS ARM64, Podman client 5.8.3/server 5.8.11, kind v0.33.0, Kubernetes v1.37.0, containerd 2.3.4, libkrun VM, 10 vCPUs, 14.9 GiB RAM, 93 GiB disk, rootful Podman, cgroup v2/systemd, crun. Default kindnet CNI and local-path storage. The observed API load balancer was Envoy v1.36.2, not HAProxy. Versions may differ on another installation; the configuration uses the installed kind release's default node image.
+Observed environment (November 2026): ARM64, Podman client 5.8.3/server 5.8.11, kind v0.33.0, Kubernetes v1.37.0, containerd 2.3.4, libkrun VM, 10 vCPUs, 14.9 GiB RAM, 93 GiB disk, rootful Podman, cgroup v2/systemd, crun. Default kindnet CNI and local-path storage. The observed API load balancer was Envoy v1.36.2, not HAProxy. Versions may differ on another installation; the configuration uses the installed kind release's default node image.
 
-All six nodes run inside one VM. Zones are simulated labels, not independent failure domains. The VM, Mac, single Envoy container and local storage are single points of failure. This is not a production deployment or a physical HA design.
+All six nodes run inside one VM. Zones are simulated labels, not independent failure domains. The shared runtime, single Envoy container and local storage are single points of failure. This is not a production deployment or a physical HA design.
 
 ## 2. Install and verify prerequisites
 
-Install Podman Desktop using its official installer (https://podman-desktop.io/). Install Homebrew if needed (https://brew.sh/), then run:
+Install Podman Desktop using its official installer (https://podman-desktop.io/). Install kind, kubectl and jq using the appropriate package manager or official binaries, then verify:
 
 ```bash
-brew install kind kubectl jq
 podman version
 kind version
 kubectl version --client
@@ -49,7 +50,9 @@ podman info --format json | jq '.host | {cgroupVersion,cgroupManager,ociRuntime,
 podman machine ssh 'free -h; nproc; df -h /'
 ```
 
-If no machine exists, initialize one instead with `podman machine init --cpus 10 --memory 15258 --disk-size 93 --rootful`, then start it. Use the default rootful connection (check `podman system connection list`). The observed VM provider was libkrun; no provider switch was required. Reserve sufficient memory for macOS itself. Do not delete an existing machine just to resize it.
+If no machine exists, initialize one instead with `podman machine init --cpus 10 --memory 15258 --disk-size 93 --rootful`, then start it. Use the default rootful connection (check `podman system connection list`). The observed VM provider was libkrun; no provider switch was required. Reserve sufficient resources for the host environment. Do not delete an existing machine just to resize it.
+
+![Runtime verification](docs/screenshots/01-runtime.png)
 
 ## 3. Set up the project
 
@@ -98,6 +101,8 @@ kubectl get nodes -L topology.kubernetes.io/zone
 
 Expected: all six nodes Ready; three workers in zone-a/b/c, three etcd pods, three API servers, three schedulers and three controller managers. The original node IPs were 10.89.0.21/.19/.18 (control planes) and .22/.20/.17 (workers); rediscover addresses on rebuild.
 
+![Six Ready nodes](docs/screenshots/02-nodes.png)
+
 ## 5. Configure CoreDNS HA
 
 Initially both CoreDNS replicas ran on the first control plane. The target is exactly one on each control-plane node, leaving workers for applications.
@@ -116,6 +121,8 @@ kubectl -n kube-system get pdb coredns-pdb
 The merge patch preserves the existing kubeadm CoreDNS tolerations, including the control-plane NoSchedule toleration. If absent in another distribution, add the appropriate toleration before expecting the rollout to succeed. `nodeSelector` restricts placement, required anti-affinity prevents co-location, and rolling update maxSurge=0/maxUnavailable=1 allows updates with exactly three eligible nodes. The PDB permits one voluntary disruption when all three replicas are healthy; it cannot prevent involuntary failures or guarantee availability during a Deployment rollout.
 
 Observed final CoreDNS pod IPs: 10.244.0.5, 10.244.1.2, 10.244.2.3, one per control plane. Temporary scheduling/readiness warnings during the rollout cleared as all pods reached 1/1 Running with zero restarts. With a control plane offline, the third replica cannot schedule elsewhere under the strict placement rules.
+
+![CoreDNS and PDB](docs/screenshots/03-coredns.png)
 
 ## 6. Validate DNS end to end
 
@@ -140,6 +147,8 @@ done
 
 Observed results: DNS Service 10.96.0.10, Kubernetes Service 10.96.0.1, internal/external DNS successful, all three direct backend lookups successful. External DNS answers depend on upstream connectivity.
 
+![DNS validation](docs/screenshots/04-dns.png)
+
 ## 7. Verify etcd and Kubernetes leader election
 
 ```bash
@@ -154,6 +163,10 @@ kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.hol
 
 All three members were healthy in the original lab, with individual proposal health-check times of 4.37, 4.86 and 6.30 ms. Both scheduler and controller-manager leaders initially ran on control-plane1. The etcd leader is independent; identify it from IS LEADER in endpoint status. A three-voter etcd cluster requires two healthy voting members for quorum.
 
+![etcd health](docs/screenshots/05-etcd.png)
+
+![Leader identities](docs/screenshots/06-leaders.png)
+
 ## 8. Back up etcd before failure testing
 
 ```bash
@@ -161,7 +174,7 @@ All three members were healthy in the original lab, with individual proposal hea
 ls -lh backups/
 ```
 
-The script saves a snapshot using a single local endpoint, inspects it with etcdutl, copies it out of the node to the Mac, restricts permissions, and creates a SHA-256 checksum. It removes the temporary snapshot from the node after copying. Snapshot inspection/checksum are not a restore test. etcd contains cluster objects and Secrets, not application PV contents. Keep backups private and outside Git. A full disaster-recovery exercise requires a separate restore runbook and compatible etcd versions/certificates.
+The script saves a snapshot using a single local endpoint, inspects it with etcdutl, copies it out of the node to the local backup directory, restricts permissions, and creates a SHA-256 checksum. It removes the temporary snapshot from the node after copying. Snapshot inspection/checksum are not a restore test. etcd contains cluster objects and Secrets, not application PV contents. Keep backups private and outside Git. A full disaster-recovery exercise requires a separate restore runbook and compatible etcd versions/certificates.
 
 ## 9. Control-plane failure exercise
 
@@ -279,6 +292,8 @@ Actual error: `failed to validate kubelet flags: unknown 'kubernetes.io' or 'k8s
 
 Correction: remove the worker-role label from the startup YAML; keep allowed topology labels; recreate the disposable failed cluster and label workers through kubectl after registration. The corrected deployment produced six Ready nodes. Do not recreate a functioning cluster merely to reproduce the incident.
 
+![Kubelet root cause](docs/screenshots/07-rca.png)
+
 ## 12. Save to GitHub
 
 Create an empty GitHub repository named `kubernetes-3tier-ha` (private if desired). Do not initialize it with another README if pushing a fresh local repository. From your project directory:
@@ -286,7 +301,7 @@ Create an empty GitHub repository named `kubernetes-3tier-ha` (private if desire
 ```bash
 git init -b main
 git status --short
-git add README.md .gitignore infrastructure/ scripts/ applications/
+git add README.md .gitignore infrastructure/ scripts/ applications/ docs/
 git diff --cached --stat
 git diff --cached --name-only
 git commit -m "Build six-node Kubernetes HA lab with Podman"
@@ -298,6 +313,21 @@ Replace YOUR_USERNAME with your GitHub account. Authenticate using your configur
 
 ## 13. Results and future phases
 
-Confirmed from lab output: six Ready nodes, CoreDNS one per control plane, PDB minAvailable=2, three DNS endpoints, successful internal/external and individual DNS lookups, three healthy etcd members, scheduler/controller-manager leader identities. The user reported the subsequent procedure worked, but detailed snapshot/failover outputs were not supplied; record measured results locally. The packaged scripts and smoke-test manifest are consolidated versions of the commands, not independently executed against the user's Mac.
+Confirmed from lab output: six Ready nodes, CoreDNS one per control plane, PDB minAvailable=2, three DNS endpoints, successful internal/external and individual DNS lookups, three healthy etcd members, scheduler/controller-manager leader identities. The user reported the subsequent procedure worked, but detailed snapshot/failover outputs were not supplied; record measured results locally. The packaged scripts and smoke-test manifest are consolidated versions of the commands, not independently executed against the running environment.
 
 Next: worker failover measurements, verify CNI NetworkPolicy support, CloudNativePG database replication, FastAPI backend, NGINX frontend, ingress/load balancing, TLS, GitOps, metrics/logging and application backup/restore. Default local-path storage does not provide cross-node data replication. Do not assume NetworkPolicy enforcement without testing the installed CNI.
+
+## 14. Next implementation phase (planned, not yet verified)
+
+The three-tier application will use CloudNativePG PostgreSQL (three instances), Python FastAPI and NGINX. Before installation, verify all nodes and storage, inspect the available Helm chart versions and confirm Kubernetes compatibility.
+
+```bash
+kubectl get nodes
+kubectl get storageclass
+helm version
+helm repo add cnpg https://cloudnative-pg.github.io/charts
+helm repo update
+helm search repo cnpg/cloudnative-pg --versions
+```
+
+Database operator installation, replication, application deployment and application failover are not claimed as completed.
