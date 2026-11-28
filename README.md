@@ -301,3 +301,5 @@ Replace YOUR_USERNAME with your GitHub account. Authenticate using your configur
 Confirmed from lab output: six Ready nodes, CoreDNS one per control plane, PDB minAvailable=2, three DNS endpoints, successful internal/external and individual DNS lookups, three healthy etcd members, scheduler/controller-manager leader identities. The user reported the subsequent procedure worked, but detailed snapshot/failover outputs were not supplied; record measured results locally. The packaged scripts and smoke-test manifest are consolidated versions of the commands, not independently executed against the user's Mac.
 
 Next: worker failover measurements, verify CNI NetworkPolicy support, CloudNativePG database replication, FastAPI backend, NGINX frontend, ingress/load balancing, TLS, GitOps, metrics/logging and application backup/restore. Default local-path storage does not provide cross-node data replication. Do not assume NetworkPolicy enforcement without testing the installed CNI.
+
+## 14. Our next major implementation phase will be the actual three-tier application using PostgreSQL HA + Python FastAPI + NGINX, deployed on your existing Kubernetes cluster.
